@@ -40,7 +40,7 @@ export default function ToolsView({ onOpenEditor }: Props) {
     return (
       <div className="tl-wrap tl-wrap--full">
         <TopBar title="LaTeX" onBack={() => go("hub")} />
-        <div className="tl-fill"><ActivityTimer category="writing" /><LaTeXEditor /></div>
+        <div className="tl-fill tl-fill--editor"><ActivityTimer category="writing" /><LaTeXEditor /></div>
       </div>
     );
   }

@@ -6,6 +6,27 @@ export interface LineMark { line: number; kind: MarkKind; message: string }
 
 export const setLineMarks = StateEffect.define<LineMark[]>();
 
+/** Briefly highlight where a click in the PDF landed: the line, and the matched text when known (from/to = -1 if not). */
+export const flashSource = StateEffect.define<{ lineFrom: number; from: number; to: number } | null>();
+const flashLine = Decoration.line({ class: "cm-src-flash-line" });
+const flashText = Decoration.mark({ class: "cm-src-flash" });
+const flashField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, tr) {
+    value = value.map(tr.changes);
+    for (const e of tr.effects) {
+      if (!e.is(flashSource)) continue;
+      if (!e.value) { value = Decoration.none; continue; }
+      const docLen = tr.state.doc.length;
+      const ranges = [flashLine.range(Math.min(e.value.lineFrom, docLen))];
+      if (e.value.from >= 0 && e.value.to > e.value.from && e.value.to <= docLen) ranges.push(flashText.range(e.value.from, e.value.to));
+      value = Decoration.set(ranges, true);
+    }
+    return value;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
 const errLine = Decoration.line({ class: "cm-diag-error" });
 const warnLine = Decoration.line({ class: "cm-diag-warning" });
 
@@ -48,6 +69,7 @@ const warnMark = new Mark("warning");
 
 export const latexDiagnosticsExt: Extension = [
   marksField,
+  flashField,
   gutter({
     class: "cm-diag-gutter",
     lineMarker(view, line) {

@@ -21,7 +21,9 @@ This service only ever touches /vault/70-LaTeX/.
 
 import asyncio
 import base64
+import gzip
 import io
+import json
 import os
 import re
 import shutil
@@ -265,12 +267,13 @@ def should_try_tectonic(source: str, engine_flag: str) -> bool:
     return engine_flag in ("-pdf", "-pdfxe") and not needs_full_tex(source)
 
 
-async def run_tectonic(build_dir: Path, source_name: str) -> tuple[int, str]:
+async def run_tectonic(build_dir: Path, source_name: str, synctex: bool = True) -> tuple[int, str]:
     proc = await asyncio.create_subprocess_exec(
         tectonic_binary(),
         "-X", "compile", source_name,
         "--outdir", str(build_dir),
         "--keep-logs", "--keep-intermediates",
+        *(["--synctex"] if synctex else []),
         cwd=str(build_dir),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
@@ -283,6 +286,8 @@ async def run_tectonic(build_dir: Path, source_name: str) -> tuple[int, str]:
         _tectonic_backoff()  # most likely stuck downloading its bundle
         return 124, "Tectonic exceeded the time limit and was killed."
     out = stdout.decode(errors="replace")
+    if synctex and (proc.returncode or 0) != 0 and re.search(r"unexpected argument|unrecognized|--synctex", out[-1500:], re.I) and not (build_dir / source_name).with_suffix(".log").exists():
+        return await run_tectonic(build_dir, source_name, synctex=False)  # older tectonic without --synctex
     if (proc.returncode or 0) != 0 and _NETWORK_FAIL_RE.search(out[-2000:]):
         _tectonic_backoff()
     # --keep-logs writes a normal TeX log; prefer it so error parsing is unchanged.
@@ -300,10 +305,24 @@ def with_companion_packages(missing: list[str]) -> list[str]:
     return out
 
 
+# latexmk engine flag -> (latexmk option that sets the command, program). Used to add -synctex=1 so the preview
+# can map a click in the PDF back to the .tex line.
+_SYNCTEX_CMD = {
+    "-pdf": ("-pdflatex", "pdflatex"),
+    "-pdfxe": ("-xelatex", "xelatex"),
+    "-pdflua": ("-lualatex", "lualatex"),
+}
+
+
 async def run_latexmk(build_dir: Path, source_name: str, engine_flag: str, force: bool = False) -> tuple[int, str]:
+    synctex_args: list[str] = []
+    if engine_flag in _SYNCTEX_CMD:
+        opt, prog = _SYNCTEX_CMD[engine_flag]
+        synctex_args = [f"{opt}={prog} -synctex=1 -interaction=nonstopmode -shell-escape %O %S"]
     proc = await asyncio.create_subprocess_exec(
         "latexmk",
         engine_flag,
+        *synctex_args,
         *(["-g"] if force else []),  # -g: rerun even though latexmk remembers an earlier failure
         "-interaction=nonstopmode",
         "-shell-escape",  # minted / svg / pythontex / gnuplot call external programs
@@ -489,11 +508,226 @@ async def compile_latex(payload: CompileRequest):
 
         pdf_b64 = base64.b64encode(pdf_path.read_bytes()).decode("ascii")
         result = {"pdf_b64": pdf_b64, "log": log, "errors": [], "engine": engine_used}
+        try:
+            sid = save_synctex(source_path, job, stem)
+            if sid:
+                result["synctex_id"] = sid
+        except Exception:  # source mapping is a bonus; never fail a compile over it
+            pass
         if notice:
             result["notice"] = notice
         return result
     finally:
         shutil.rmtree(job, ignore_errors=True)
+
+
+# ── SyncTeX: click / select in the PDF -> the .tex file and line ────────────────
+SYNCTEX_DIR = WORK_DIR / "_synctex"
+SYNCTEX_KEEP = 6  # most recent compiles kept for lookups
+_SYNCTEX_CACHE: dict[str, dict] = {}
+
+
+def save_synctex(source_path: Path, job: Path, stem: str) -> str | None:
+    """Keep the compile's .synctex(.gz) after the job dir is deleted, with what is needed to name files."""
+    found = None
+    for suffix in (".synctex.gz", ".synctex"):
+        cand = source_path.with_name(source_path.stem + suffix)
+        if cand.exists():
+            found = cand
+            break
+    if found is None:
+        return None
+    SYNCTEX_DIR.mkdir(parents=True, exist_ok=True)
+    sid = uuid.uuid4().hex[:16]
+    dest = SYNCTEX_DIR / f"{sid}{'.synctex.gz' if found.name.endswith('.gz') else '.synctex'}"
+    shutil.copy2(found, dest)
+    top = stem.split("/", 1)[0] if "/" in stem else ""
+    meta = {"job": str(job), "build": str(source_path.parent), "top": top}
+    (SYNCTEX_DIR / f"{sid}.json").write_text(json.dumps(meta))
+    # prune old ones
+    metas = sorted(SYNCTEX_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in metas[SYNCTEX_KEEP:]:
+        for f in SYNCTEX_DIR.glob(old.stem + ".*"):
+            f.unlink(missing_ok=True)
+        _SYNCTEX_CACHE.pop(old.stem, None)
+    return sid
+
+
+_NODE_RE = re.compile(
+    r"^([\[(hvkgx$])(\d+),(-?\d+)(?:,-?\d+)?:(-?\d+),(-?\d+)(?::(-?\d+)(?:,(-?\d+),(-?\d+))?)?"
+)
+
+
+def parse_synctex(path: Path) -> dict:
+    """Parse a .synctex(.gz) into {inputs, unit, mag, xoff, yoff, pages: {n: [node, ...]}}.
+    A node is [kind, tag, line, x, y, w, h, d, parent_index]; boxes keep their children via parent_index."""
+    raw = gzip.open(path, "rt", errors="replace").read() if path.name.endswith(".gz") else path.read_text(errors="replace")
+    inputs: dict[int, str] = {}
+    unit = mag = 1.0
+    xoff = yoff = 0.0
+    pages: dict[int, list] = {}
+    nodes: list | None = None
+    stack: list[int] = []
+    for ln in raw.splitlines():
+        if not ln:
+            continue
+        c = ln[0]
+        if nodes is None:
+            if ln.startswith("Input:"):
+                _, n, p = ln.split(":", 2)
+                inputs[int(n)] = p
+            elif ln.startswith("Unit:"):
+                unit = float(ln[5:] or 1)
+            elif ln.startswith("Magnification:"):
+                mag = float(ln[14:] or 1000) / 1000.0
+            elif ln.startswith("X Offset:"):
+                xoff = float(ln[9:] or 0)
+            elif ln.startswith("Y Offset:"):
+                yoff = float(ln[9:] or 0)
+            elif c == "{":
+                nodes = pages.setdefault(int(ln[1:]), [])
+                stack = []
+            continue
+        if c == "{":
+            nodes = pages.setdefault(int(ln[1:]), [])
+            stack = []
+        elif c == "}":
+            nodes = None
+            stack = []
+        elif c in "])":
+            if stack:
+                stack.pop()
+        elif ln.startswith("Postamble"):
+            break
+        else:
+            m = _NODE_RE.match(ln)
+            if not m:
+                continue
+            kind, tag, line, x, y, a, b, d = m.groups()
+            parent = stack[-1] if stack else -1
+            if kind in "[(":
+                nodes.append([kind, int(tag), int(line), int(x), int(y), int(a or 0), int(b or 0), int(d or 0), parent])
+                stack.append(len(nodes) - 1)
+            elif kind in "hv":
+                nodes.append([kind, int(tag), int(line), int(x), int(y), int(a or 0), int(b or 0), int(d or 0), parent])
+            elif kind == "k":
+                nodes.append([kind, int(tag), int(line), int(x), int(y), int(a or 0), 0, 0, parent])
+            else:  # g, x, $
+                nodes.append([kind, int(tag), int(line), int(x), int(y), 0, 0, 0, parent])
+    return {"inputs": inputs, "unit": unit, "mag": mag, "xoff": xoff, "yoff": yoff, "pages": pages}
+
+
+def _synctex_index(sid: str) -> tuple[dict, dict]:
+    if not re.fullmatch(r"[0-9a-f]{16}", sid or ""):
+        raise HTTPException(status_code=400, detail="Bad synctex id")
+    meta_path = SYNCTEX_DIR / f"{sid}.json"
+    if not meta_path.exists():
+        raise HTTPException(status_code=404, detail="Synctex data expired — recompile")
+    meta = json.loads(meta_path.read_text())
+    idx = _SYNCTEX_CACHE.get(sid)
+    if idx is None:
+        f = next(iter(SYNCTEX_DIR.glob(sid + ".synctex*")), None)
+        if f is None:
+            raise HTTPException(status_code=404, detail="Synctex data expired — recompile")
+        idx = _SYNCTEX_CACHE[sid] = parse_synctex(f)
+    return idx, meta
+
+
+def _project_path(idx: dict, meta: dict, tag: int) -> str | None:
+    raw = idx["inputs"].get(tag)
+    if not raw:
+        return None
+    p = Path(raw)
+    build, job = Path(meta["build"]), Path(meta["job"])
+    abs_p = (p if p.is_absolute() else build / p)
+    try:
+        rel = os.path.normpath(abs_p).replace("\\", "/")
+        rel = os.path.relpath(rel, str(job)).replace("\\", "/")
+    except ValueError:
+        return None
+    if rel.startswith(".."):
+        return None  # a system file (class / package), not part of the project
+    return f"{meta['top']}/{rel}" if meta["top"] else rel
+
+
+def synctex_edit(idx: dict, meta: dict, page: int, x_pt: float, y_pt: float) -> dict | None:
+    """x_pt / y_pt: position on the page in PDF points (1/72 in) from the top-left corner."""
+    nodes = idx["pages"].get(page)
+    if not nodes:
+        return None
+    # SyncTeX units -> PDF points (bp)
+    k = idx["unit"] * idx["mag"] / 65536.0 * (72.0 / 72.27)
+    # xelatex (xdvipdfmx) keeps the 1in page origin in "X/Y Offset" (same units as the values); pdflatex bakes it in (offset 0)
+    px = lambda v: (v + idx["xoff"]) * k
+    py = lambda v: (v + idx["yoff"]) * k
+    children: dict[int, list[int]] = {}
+    for i, n in enumerate(nodes):
+        children.setdefault(n[8], []).append(i)
+    best = None  # (area, box_index)
+    for i, n in enumerate(nodes):
+        if n[0] not in "(h" or n[2] <= 0 and not children.get(i):
+            continue
+        x0, y_base = px(n[3]), py(n[4])
+        w, h, d = n[5] * k, n[6] * k, n[7] * k
+        top, bottom = y_base - h, y_base + d
+        pad = 2.0
+        if x0 - pad <= x_pt <= x0 + w + pad and top - pad <= y_pt <= bottom + pad:
+            kids = [nodes[c] for c in children.get(i, []) if nodes[c][2] > 0]
+            if not kids and n[2] <= 0:
+                continue
+            area = max(w, 1.0) * max(h + d, 1.0)
+            if best is None or area < best[0]:
+                best = (area, i)
+    if best is None:
+        # nothing under the point: fall back to the nearest text line vertically
+        near = None
+        for i, n in enumerate(nodes):
+            if n[0] != "(" or n[2] <= 0:
+                continue
+            kids = [nodes[c] for c in children.get(i, []) if nodes[c][2] > 0]
+            if not kids:
+                continue
+            y_base = py(n[4])
+            dist = abs(y_base - y_pt)
+            if near is None or dist < near[0]:
+                near = (dist, i)
+        if near is None or near[0] > 40:
+            return None
+        best = (0, near[1])
+    box = nodes[best[1]]
+    kids = [nodes[c] for c in children.get(best[1], []) if nodes[c][2] > 0 and nodes[c][0] in "kgx$h("]
+    # "x" nodes only mark where the engine's position was; they can carry the line of whatever follows the text
+    cands = [c for c in kids if c[0] != "x"] or kids or [box]
+    pick = min(cands, key=lambda c: abs(px(c[3]) - x_pt))
+    # the last child starting at/left of the point is the best owner of what is under it
+    left = [c for c in cands if px(c[3]) <= x_pt + 0.5]
+    if left:
+        pick = max(left, key=lambda c: px(c[3]))
+    file = _project_path(idx, meta, pick[1])
+    if not file:
+        # a node from a package/class file: use the nearest project-owned child instead
+        owned = [(c, _project_path(idx, meta, c[1])) for c in cands]
+        owned = [(c, f) for c, f in owned if f]
+        if not owned:
+            return None
+        pick, file = min(owned, key=lambda cf: abs(px(cf[0][3]) - x_pt))
+    return {"file": file, "line": pick[2]}
+
+
+class SynctexEditRequest(BaseModel):
+    id: str
+    page: int
+    x: float
+    y: float
+
+
+@app.post("/synctex/edit")
+async def synctex_edit_route(payload: SynctexEditRequest):
+    idx, meta = _synctex_index(payload.id)
+    hit = synctex_edit(idx, meta, payload.page, payload.x, payload.y)
+    if hit is None:
+        raise HTTPException(status_code=404, detail="No source found at that position")
+    return hit
 
 
 @app.post("/save")

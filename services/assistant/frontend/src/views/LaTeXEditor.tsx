@@ -14,7 +14,8 @@ import {
 } from "react-resizable-panels";
 import { api, type LatexFile, type LatexDiagnostic } from "../api/client";
 import LatexSidePanel, { type SideTab } from "../components/LatexSidePanel";
-import { latexDiagnosticsExt, setLineMarks } from "../lib/latexDiagnosticsExt";
+import { latexDiagnosticsExt, setLineMarks, flashSource } from "../lib/latexDiagnosticsExt";
+import "pdfjs-dist/web/pdf_viewer.css";
 import { LATEX_TEMPLATES, type LatexTemplate } from "../lib/latexTemplates";
 import {
   LatexMenuBar,
@@ -38,6 +39,27 @@ import { downloadBlobUrl, downloadBase64 } from "../lib/download";
 import { imageExt, imageFileName, imageFilesFrom } from "../lib/pastedImages";
 
 const LATEX_LANG = StreamLanguage.define(stex);
+
+/** Where in `text` does the phrase the user selected in the PDF sit? Tries long phrases first (TeX markup between
+ * words is tolerated), then shorter ones. Returns offsets into `text`, or null. */
+function findPhrase(text: string, needle: string): { from: number; to: number; words: number } | null {
+  const words = needle.replace(/[“”"]/g, "").split(/\s+/).filter((w) => w.length > 0);
+  const esc = (w: string) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // between words TeX may put a space, "~", a closing brace or a command: "the \\emph{lazy} dog"
+  const sep = "\\}*[\\s~]+(?:\\\\[a-zA-Z]+\\s*)?\\{?";
+  for (let k = Math.min(words.length, 6); k >= 2; k--) {
+    for (let start = 0; start + k <= Math.min(words.length, k + 3); start++) {
+      const m = new RegExp(words.slice(start, start + k).map(esc).join(sep), "i").exec(text);
+      if (m) return { from: m.index, to: m.index + m[0].length, words: k };
+    }
+  }
+  const longest = [...words].sort((x, y) => y.length - x.length)[0];
+  if (longest && longest.length >= 5) {
+    const m = new RegExp(esc(longest), "i").exec(text);
+    if (m) return { from: m.index, to: m.index + m[0].length, words: 1 };
+  }
+  return null;
+}
 
 const DEFAULT_TEMPLATE = LATEX_TEMPLATES[0];
 const LATEX_TEMPLATE_SETTINGS_KEY = "yggdrasil:latex-template-settings";
@@ -269,13 +291,17 @@ function PreviewPane({
   compiling,
   pdfOnly,
   onShowEditor,
+  onPick,
 }: {
   pdfUrl: string | null;
   pdfName: string;
   compiling: boolean;
   pdfOnly?: boolean;
   onShowEditor?: () => void;
+  /** A click (Cmd/Ctrl+click) or text selection in the PDF: page and x/y in PDF points from the page's top-left. */
+  onPick?: (p: { page: number; x: number; y: number; text: string }) => void;
 }) {
+  const [syncOn, setSyncOn] = useState(() => { try { return localStorage.getItem("yggdrasil:latex-pdf-sync") !== "off"; } catch { return true; } });
   const hostRef = useRef<HTMLDivElement | null>(null);
   const paneRef = useRef<HTMLDivElement | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -316,6 +342,15 @@ function PreviewPane({
           const unscaled = page.getViewport({ scale: 1 });
           const scale = width / unscaled.width;
           const viewport = page.getViewport({ scale });
+          const wrap = document.createElement("div");
+          wrap.className = "latex-pdf-pagewrap";
+          wrap.dataset.page = String(pageNum);
+          wrap.dataset.wpt = String(unscaled.width);
+          wrap.dataset.hpt = String(unscaled.height);
+          wrap.style.width = `${viewport.width}px`;
+          wrap.style.height = `${viewport.height}px`;
+          wrap.style.setProperty("--scale-factor", String(viewport.scale));
+          wrap.style.setProperty("--total-scale-factor", String(viewport.scale));
           const canvas = document.createElement("canvas");
           canvas.className = "latex-pdf-page";
           canvas.width = viewport.width;
@@ -324,7 +359,16 @@ function PreviewPane({
           if (!ctx) continue;
           await page.render({ canvasContext: ctx, viewport }).promise;
           if (cancelled) return;
-          host.appendChild(canvas);
+          wrap.appendChild(canvas);
+          // selectable / searchable text over the page image
+          const tl = document.createElement("div");
+          tl.className = "textLayer";
+          wrap.appendChild(tl);
+          host.appendChild(wrap);
+          try {
+            await new pdfjs.TextLayer({ textContentSource: page.streamTextContent(), container: tl, viewport }).render();
+          } catch { /* the page still shows without selectable text */ }
+          if (cancelled) return;
         }
       } catch (e: unknown) {
         if (!cancelled) {
@@ -337,6 +381,41 @@ function PreviewPane({
       cancelled = true;
     };
   }, [pdfUrl, zoom, fullscreen]);
+
+  function pageAt(x: number, y: number): { page: number; px: number; py: number } | null {
+    const host = hostRef.current;
+    if (!host) return null;
+    for (const w of Array.from(host.querySelectorAll<HTMLElement>(".latex-pdf-pagewrap"))) {
+      const r = w.getBoundingClientRect();
+      if (y >= r.top - 4 && y <= r.bottom + 4 && x >= r.left - 4 && x <= r.right + 4 && r.width > 0) {
+        const wpt = Number(w.dataset.wpt), hpt = Number(w.dataset.hpt);
+        return { page: Number(w.dataset.page), px: ((x - r.left) / r.width) * wpt, py: ((y - r.top) / r.height) * hpt };
+      }
+    }
+    return null;
+  }
+
+  /** Selecting text (or Cmd/Ctrl+clicking) in the PDF reports where, so the editor can jump to that source line. */
+  function onPagesMouseUp(e: React.MouseEvent<HTMLDivElement>) {
+    if (!onPick) return;
+    const sel = window.getSelection();
+    const text = sel && !sel.isCollapsed ? sel.toString().replace(/\s+/g, " ").trim() : "";
+    let x: number, y: number;
+    if (text && sel && sel.rangeCount && syncOn) {
+      const range = sel.getRangeAt(0);
+      if (!hostRef.current?.contains(range.commonAncestorContainer)) return;
+      const rect = range.getClientRects()[0] ?? range.getBoundingClientRect();
+      x = rect.left + 1;
+      y = rect.top + rect.height / 2;
+    } else if (e.metaKey || e.ctrlKey) {
+      x = e.clientX;
+      y = e.clientY;
+    } else {
+      return;
+    }
+    const at = pageAt(x, y);
+    if (at) onPick({ page: at.page, x: at.px, y: at.py, text });
+  }
 
   return (
     <div
@@ -367,11 +446,20 @@ function PreviewPane({
             onDownload={() =>
               downloadBlobUrl(pdfUrl, pdfName.endsWith(".pdf") ? pdfName : `${pdfName || "document"}.pdf`)
             }
+            extra={onPick ? (
+              <button
+                type="button"
+                className="latex-pdf-sync"
+                aria-pressed={syncOn}
+                title={syncOn ? "Selecting text in the PDF jumps to its place in the source (click to turn off; Cmd/Ctrl+click always jumps)" : "Source jump on selection is off (Cmd/Ctrl+click in the PDF still jumps)"}
+                onClick={() => setSyncOn((v) => { const n = !v; try { localStorage.setItem("yggdrasil:latex-pdf-sync", n ? "on" : "off"); } catch { /* ignore */ } return n; })}
+              >⇄ Source</button>
+            ) : undefined}
           />
           {renderError ? (
             <div className="latex-preview-empty">Preview error: {renderError}</div>
           ) : (
-            <div ref={hostRef} className="latex-pdf-pages" />
+            <div ref={hostRef} className="latex-pdf-pages" onMouseUp={onPagesMouseUp} />
           )}
         </>
       ) : (
@@ -413,6 +501,9 @@ export default function LaTeXEditor() {
   const [sideTab, setSideTab] = useState<SideTab>("problems");
   const [historyTick, setHistoryTick] = useState(0);
   const pendingJumpRef = useRef<number | null>(null);
+  const pendingNeedleRef = useRef<string | null | undefined>(undefined); // set when the jump comes from the PDF
+  const flashTimerRef = useRef<number | undefined>(undefined);
+  const [synctexId, setSynctexId] = useState<string | null>(null);
   const saveCompileRef = useRef<() => void>(() => {});
   function clearDiags() {
     setDiagnostics([]);
@@ -444,7 +535,62 @@ export default function LaTeXEditor() {
     });
     view.focus();
   }
-  function jumpTo(file: string, line: number | null) {
+  /** Show where a click in the PDF landed: scroll there and flash the line (and the matched words) without taking focus. */
+  function revealSource(line: number | null, needle?: string | null) {
+    const view = viewRef.current;
+    if (!view || !line) return;
+    const doc = view.state.doc;
+    const n = Math.min(Math.max(1, line), doc.lines);
+    const ln = doc.line(n);
+    let from = -1, to = -1;
+    if (needle) {
+      // the line SyncTeX reports is where the paragraph piece starts: look a little before and well after it
+      const a = doc.line(Math.max(1, n - 6)).from;
+      const b = doc.line(Math.min(doc.lines, n + 25)).to;
+      const win = doc.sliceString(a, b);
+      const hit = findPhrase(win, needle);
+      if (hit) { from = a + hit.from; to = a + hit.to; }
+    }
+    const anchor = from >= 0 ? from : ln.from;
+    view.dispatch({
+      selection: { anchor },
+      effects: [EditorView.scrollIntoView(anchor, { y: "center" }), flashSource.of({ lineFrom: doc.lineAt(anchor).from, from, to })],
+    });
+    window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => viewRef.current?.dispatch({ effects: flashSource.of(null) }), 2600);
+  }
+  /** No SyncTeX data (or no hit): find the selected words in the open file and the project's other .tex files. */
+  async function findInSources(text: string): Promise<{ file: string; line: number } | null> {
+    const cur = filename.trim();
+    const search = (src: string): number | null => {
+      const hit = findPhrase(src, text);
+      return hit && hit.words >= Math.min(2, text.split(/\s+/).length) ? src.slice(0, hit.from).split("\n").length : null;
+    };
+    const here = search(getSource());
+    if (here) return { file: cur, line: here };
+    const top = cur.includes("/") ? cur.split("/")[0] + "/" : "";
+    for (const f of files.filter((x) => x.name.startsWith(top) && x.name.replace(/\.tex$/, "") !== cur).slice(0, 40)) {
+      try {
+        const r = await api.latex.getFile(f.name.replace(/\.tex$/, ""));
+        const l = search(r.source);
+        if (l) return { file: f.name, line: l };
+      } catch { /* skip unreadable file */ }
+    }
+    return null;
+  }
+  async function handlePdfPick(p: { page: number; x: number; y: number; text: string }) {
+    let hit: { file: string; line: number } | null = null;
+    if (synctexId) {
+      try { hit = await api.latex.synctexEdit(synctexId, p.page, p.x, p.y); } catch { hit = null; }
+    }
+    if (!hit && p.text) hit = await findInSources(p.text);
+    if (!hit) {
+      setSaveMsg({ text: synctexId ? "Couldn't find that spot in the source" : "Recompile once to enable jumping from the PDF to the source", ok: false });
+      return;
+    }
+    jumpTo(hit.file, hit.line, p.text || null, true);
+  }
+  function jumpTo(file: string, line: number | null, needle?: string | null, fromPdf = false) {
     if (viewMode === "pdf") changeViewMode("split");
     const norm = (file || "").replace(/^\.\//, "");
     const stem = norm.replace(/\.tex$/i, "");
@@ -453,13 +599,15 @@ export default function LaTeXEditor() {
     const full = dir && !stem.startsWith(dir + "/") ? `${dir}/${stem}` : stem;
     const isCurrent = !stem || full === cur || stem === cur || stem === cur.split("/").pop() || stem === (mainFile || "").replace(/\.tex$/i, "");
     if (isCurrent) {
-      window.setTimeout(() => jumpToLine(line), 60);
+      window.setTimeout(() => (fromPdf ? revealSource(line, needle) : jumpToLine(line)), 60);
       return;
     }
     const hit = files.find((f) => f.name === `${full}.tex` || f.name === `${stem}.tex`);
     if (hit) {
       pendingJumpRef.current = line;
-      void handleSelectFile(hit.name);
+      pendingNeedleRef.current = fromPdf ? (needle ?? null) : undefined;
+      const sameProject = (hit.name.split("/")[0] || "") === (cur.split("/")[0] || "") && cur.includes("/");
+      void handleSelectFile(hit.name, { keepPdf: sameProject && Boolean(pdfUrl) });
     } else {
       setSaveMsg({ text: `Cannot open ${norm} (not a .tex file in the vault)`, ok: false });
     }
@@ -1044,12 +1192,15 @@ export default function LaTeXEditor() {
       })
     : assets.filter((file) => !file.name.includes("/"));
 
-  async function handleSelectFile(name: string) {
+  async function handleSelectFile(name: string, opts?: { keepPdf?: boolean }) {
     setViewAsset(null);
     setSelected(name);
     setSaveMsg(null);
-    clearPdfUrl();
-    clearDiags();
+    // Jumping between files of one project (e.g. from a PDF click) keeps the compiled PDF.
+    if (!opts?.keepPdf) {
+      clearPdfUrl();
+      clearDiags();
+    }
     if (!name) {
       setFilename(todayFilename());
       setSource(defaultTemplate.source, { recordHistory: false });
@@ -1066,8 +1217,10 @@ export default function LaTeXEditor() {
       setHistoryTick((n) => n + 1);
       if (pendingJumpRef.current) {
         const ln = pendingJumpRef.current;
+        const needle = pendingNeedleRef.current;
         pendingJumpRef.current = null;
-        window.setTimeout(() => jumpToLine(ln), 120);
+        pendingNeedleRef.current = undefined;
+        window.setTimeout(() => (needle !== undefined ? revealSource(ln, needle) : jumpToLine(ln)), 120);
       }
     } catch {
       setSaveMsg({ text: "Failed to load file", ok: false });
@@ -1135,6 +1288,7 @@ export default function LaTeXEditor() {
     try {
       const r = await api.latex.compile(getSource(), filename.trim() || "draft");
       setPdfFromBase64(r.pdf_b64);
+      setSynctexId(r.synctex_id ?? null);
       const ds = r.diagnostics ?? [];
       setDiagnostics(ds);
       setCompileLog(r.log || "");
@@ -1145,6 +1299,7 @@ export default function LaTeXEditor() {
     } catch (e: unknown) {
       const err = e as Error & { data?: { log?: string; errors?: string[]; diagnostics?: LatexDiagnostic[]; main_file?: string } };
       clearPdfUrl();
+      setSynctexId(null);
       let ds = err.data?.diagnostics ?? [];
       if (!ds.length) {
         const msgs = err.data?.errors?.length ? err.data.errors : [err.message || "Compile failed"];
@@ -1457,7 +1612,17 @@ export default function LaTeXEditor() {
   }
 
   async function handleUploadFolder() {
-    folderInputRef.current?.click();
+    const el = folderInputRef.current;
+    if (!el) return;
+    // Set the directory flags right before opening the picker; React does not
+    // reliably forward these non-standard attributes, which left only file selection.
+    const dirEl = el as HTMLInputElement & { webkitdirectory?: boolean; directory?: boolean };
+    dirEl.webkitdirectory = true;
+    dirEl.directory = true;
+    el.setAttribute("webkitdirectory", "");
+    el.setAttribute("directory", "");
+    el.removeAttribute("accept");
+    el.click();
   }
 
   /** Import a project .zip (e.g. Overleaf "Download source") as its own project folder. */
@@ -1655,7 +1820,7 @@ export default function LaTeXEditor() {
         onNewFile={handleNewFile}
         onNewFolder={handleNewFolder}
         onUploadFiles={() => fileInputRef.current?.click()}
-        onUploadFolder={() => folderInputRef.current?.click()}
+        onUploadFolder={handleUploadFolder}
         onDownloadPdf={handleDownloadPdf}
         onDownloadSource={handleDownloadSource}
         onDelete={handleDeleteSelected}
@@ -1866,7 +2031,6 @@ export default function LaTeXEditor() {
         multiple
         style={{ display: "none" }}
         onChange={onUploadFolder}
-        {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
       />
 
       <WorkspaceLayout
@@ -1936,6 +2100,7 @@ export default function LaTeXEditor() {
               compiling={compiling}
               pdfOnly={viewMode === "pdf"}
               onShowEditor={() => changeViewMode("split")}
+              onPick={(p) => void handlePdfPick(p)}
             />
             )}
           </Panel>

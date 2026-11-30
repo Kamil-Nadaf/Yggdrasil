@@ -5961,3 +5961,13 @@ h2 { font-size: 15px; color: var(--accent); }
   .arxiv-viewbar { gap: 6px; padding: 6px 8px; }
   .arxiv-pagetabs button { padding: 4px 9px; font-size: 12px; }
 }
+
+/* LaTeX: PDF preview pages carry a selectable text layer; clicking/selecting text jumps to the source */
+.latex-pdf-pagewrap { position: relative; flex: none; background: #fff; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35); }
+.latex-pdf-pagewrap .latex-pdf-page { box-shadow: none; }
+.latex-pdf-pagewrap .textLayer { z-index: 2; }
+.latex-pdf-pages, .latex-pdf-pages .textLayer, .latex-pdf-pages .textLayer span { -webkit-user-select: text; user-select: text; }
+.latex-pdf-sync { border: 1px solid var(--border); background: transparent; color: var(--muted); border-radius: calc(var(--radius) * 1); padding: 3px 8px; font-size: 11.5px; cursor: pointer; }
+.latex-pdf-sync[aria-pressed="true"] { color: var(--text); background: color-mix(in srgb, var(--page-accent, var(--accent)) 16%, transparent); border-color: color-mix(in srgb, var(--page-accent, var(--accent)) 45%, var(--border)); }
+.cm-src-flash-line { background: color-mix(in srgb, var(--page-accent, var(--accent)) 22%, transparent); }
+.cm-src-flash { background: color-mix(in srgb, var(--page-accent, var(--accent)) 50%, transparent); border-radius: 3px; }

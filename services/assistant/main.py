@@ -2924,6 +2924,19 @@ async def latex_compile(payload: LatexCompileRequest):
     return JSONResponse(status_code=status, content=data)
 
 
+class LatexSynctexEdit(BaseModel):
+    id: str
+    page: int
+    x: float
+    y: float
+
+
+@app.post("/api/latex/synctex/edit")
+async def latex_synctex_edit(payload: LatexSynctexEdit):
+    status, data = await _latex_json("POST", "/synctex/edit", json=payload.model_dump(), timeout=20.0)
+    return JSONResponse(status_code=status, content=data)
+
+
 # ── LaTeX version history (snapshots, shown in the editor's History sidebar) ───
 class LatexVersionPayload(BaseModel):
     filename: str

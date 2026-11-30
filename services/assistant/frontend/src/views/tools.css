@@ -1,6 +1,8 @@
 .tl-wrap { height: 100%; overflow: auto; padding: 18px 22px 24px; box-sizing: border-box; display: flex; flex-direction: column; gap: 14px; }
 .tl-wrap--full { padding: 10px 14px 0; overflow: hidden; gap: 8px; }
 .tl-fill { flex: 1; min-height: 0; overflow: auto; }
+/* the LaTeX editor sizes itself to the window: editor and PDF each scroll on their own, never the page */
+.tl-fill--editor { display: flex; flex-direction: column; overflow: hidden; }
 .tl-hero h1 { margin: 0; font-size: 24px; }
 .tl-hero p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
 .tl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }

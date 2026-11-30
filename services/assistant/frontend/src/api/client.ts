@@ -159,6 +159,8 @@ export interface LatexCompileResult {
   errors: string[];
   diagnostics?: LatexDiagnostic[];
   main_file?: string;
+  /** Handle for mapping a click in the PDF back to the .tex line (absent if the engine wrote no SyncTeX data). */
+  synctex_id?: string;
 }
 
 export interface LatexVersionMeta {
@@ -927,6 +929,9 @@ export const api = {
       req<{ filename: string; zip_b64: string }>("GET", `/api/latex/zip/${encodeLatexPath(path)}`),
     rename: (src: string, dest: string) =>
       req<{ ok: boolean; src: string; dest: string }>("POST", "/api/latex/rename", { src, dest }),
+    /** PDF position (page, x/y in points from the top-left) -> source file and line. */
+    synctexEdit: (id: string, page: number, x: number, y: number) =>
+      req<{ file: string; line: number }>("POST", "/api/latex/synctex/edit", { id, page, x, y }),
   },
 
   notes: {

@@ -147,5 +147,68 @@ class RunTectonicTests(unittest.TestCase):
             self.assertIn("boom", log)
 
 
+class SynctexLookupTests(unittest.TestCase):
+    """Click in the PDF -> .tex file and line, from a small hand-written SyncTeX file."""
+
+    SYNCTEX = "\n".join([
+        "SyncTeX Version:1",
+        "Input:1:/job/./main.tex",
+        "Input:2:/job/./sections/one.tex",
+        "Input:3:/usr/share/texlive/texmf-dist/tex/latex/base/article.cls",
+        "Output:pdf", "Magnification:1000", "Unit:1", "X Offset:0", "Y Offset:0", "Content:",
+        "{1",
+        "[1,5:4736286,9000000:26000000,40000000,0",
+        "(1,5:4736286,9000000:26000000,500000,100000",
+        "k1,5:4736286,9000000:100",
+        "h1,6:5000000,9000000:3000000,500000,100000",
+        ")",
+        "(2,3:4736286,12000000:26000000,500000,100000",
+        "h2,3:4736286,12000000:3000000,500000,100000",
+        "h2,4:9000000,12000000:3000000,500000,100000",
+        ")",
+        "(3,7:4736286,15000000:26000000,500000,100000",
+        "h3,7:4736286,15000000:3000000,500000,100000",
+        ")",
+        "]", "}1", "Postamble:", "Count:9",
+    ])
+
+    def _idx(self, tmp: Path):
+        f = tmp / "a.synctex"
+        f.write_text(self.SYNCTEX)
+        return ls.parse_synctex(f), {"job": "/job", "build": "/job", "top": "Paper"}
+
+    def _pt(self, sp_x: int, sp_y: int):
+        k = 1 / 65536.0 * (72.0 / 72.27)
+        return sp_x * k, sp_y * k
+
+    def test_maps_text_to_project_file_and_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            idx, meta = self._idx(Path(d))
+            x, y = self._pt(5_500_000, 12_000_000 - 200_000)
+            self.assertEqual(ls.synctex_edit(idx, meta, 1, x, y), {"file": "Paper/sections/one.tex", "line": 3})
+            x, y = self._pt(10_000_000, 12_000_000 - 200_000)
+            self.assertEqual(ls.synctex_edit(idx, meta, 1, x, y), {"file": "Paper/sections/one.tex", "line": 4})
+            x, y = self._pt(5_200_000, 9_000_000 - 200_000)
+            self.assertEqual(ls.synctex_edit(idx, meta, 1, x, y), {"file": "Paper/main.tex", "line": 6})
+
+    def test_nothing_near_returns_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            idx, meta = self._idx(Path(d))
+            self.assertIsNone(ls.synctex_edit(idx, meta, 1, 300.0, 700.0))
+            self.assertIsNone(ls.synctex_edit(idx, meta, 9, 100.0, 100.0))
+
+    def test_system_files_are_not_project_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            idx, meta = self._idx(Path(d))
+            self.assertIsNone(ls._project_path(idx, meta, 3))
+            self.assertEqual(ls._project_path(idx, meta, 1), "Paper/main.tex")
+
+    def test_flat_file_has_no_project_prefix(self):
+        with tempfile.TemporaryDirectory() as d:
+            idx, meta = self._idx(Path(d))
+            meta["top"] = ""
+            self.assertEqual(ls._project_path(idx, meta, 2), "sections/one.tex")
+
+
 if __name__ == "__main__":
     unittest.main()

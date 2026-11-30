@@ -118,6 +118,7 @@ export function PreviewToolbar({
   downloadBusy,
   downloadDisabled,
   onDownload,
+  extra,
 }: {
   statusLabel: string;
   zoom: number;
@@ -133,11 +134,14 @@ export function PreviewToolbar({
   downloadBusy?: boolean;
   downloadDisabled?: boolean;
   onDownload: () => void;
+  /** Extra controls shown before the zoom buttons. */
+  extra?: React.ReactNode;
 }) {
   return (
     <div className="latex-preview-toolbar">
       <span className="mono muted">{statusLabel}</span>
       <div className="latex-preview-actions">
+        {extra}
         <button
           type="button"
           className="latex-preview-icon-btn"

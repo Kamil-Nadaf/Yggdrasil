@@ -58,6 +58,9 @@ export function WorkspaceSidebar({
   searchTerm,
   onSearchChange,
   onCollapse,
+  groupRoot = false,
+  projectMeta,
+  mainFile = "",
 }: {
   title?: string;
   files: WorkspaceFile[];
@@ -83,7 +86,15 @@ export function WorkspaceSidebar({
   searchTerm: string;
   onSearchChange: (value: string) => void;
   onCollapse: () => void;
+  /** At the root, show folders as a "Projects" list and tuck dated drafts away. */
+  groupRoot?: boolean;
+  projectMeta?: Record<string, { main: string | null; count: number }>;
+  /** Entry file of the open project, flagged with a "main" badge. */
+  mainFile?: string;
 }) {
+  const grouped = groupRoot && currentFolder === "";
+  const isDraft = (n: string) => /^draft-\d{4}-\d{2}-\d{2}/.test(n);
+  const [draftsOpen, setDraftsOpen] = useState(false);
   const [ctx, setCtx] = useState<{ x: number; y: number; path: string; kind: "file" | "folder" | "asset" } | null>(null);
   const [dragOverFolder, setDragOverFolder] = useState<string | null>(null);
 
@@ -200,6 +211,7 @@ export function WorkspaceSidebar({
 
         {folders.length > 0 && (
           <div className="latex-tree-section">
+            {grouped && <div className="latex-tree-label">Projects · {folders.length}</div>}
             {folders.map((folder) => (
               <div
                 key={folder}
@@ -241,6 +253,11 @@ export function WorkspaceSidebar({
                 <div className="latex-tree-folder-icon" aria-hidden>📁</div>
                 <div className="latex-tree-name" title={`${displayName(folder)} — right-click to rename`}>
                   {displayName(folder)}
+                  {grouped && projectMeta?.[folder] && (
+                    <span className="latex-tree-sub">
+                      {projectMeta[folder].main ? `main: ${projectMeta[folder].main}` : "no .tex yet"} · {projectMeta[folder].count} files
+                    </span>
+                  )}
                 </div>
                 <div className="latex-tree-folder-actions">
                   <button
@@ -264,7 +281,13 @@ export function WorkspaceSidebar({
           <div className="latex-tree-empty">No files here yet</div>
         ) : (
           <>
-            {files.map((f) => (
+            {grouped && (files.length > 0 || assets.length > 0) && <div className="latex-tree-label">Loose files</div>}
+            {grouped && files.some((f) => isDraft(f.name)) && (
+              <div className="latex-tree-item latex-tree-drafts" onClick={() => setDraftsOpen((o) => !o)}>
+                <div className="latex-tree-name">{draftsOpen ? "▾" : "▸"} Drafts ({files.filter((f) => isDraft(f.name)).length})</div>
+              </div>
+            )}
+            {files.filter((f) => !grouped || draftsOpen || !isDraft(f.name)).map((f) => (
               <div
                 key={f.name}
                 className={`latex-tree-item${selected === f.name ? " active" : ""}`}
@@ -290,9 +313,11 @@ export function WorkspaceSidebar({
                 <div className="latex-tree-name" title={`${displayName(f.name)} — right-click to rename`}>
                   {displayName(f.name)}
                 </div>
-                {typeof f.size === "number" && (
+                {mainFile && f.name === mainFile ? (
+                  <div className="latex-tree-badge">main</div>
+                ) : typeof f.size === "number" ? (
                   <div className="latex-tree-meta">{(f.size / 1024).toFixed(1)} KB</div>
-                )}
+                ) : null}
                 <button
                   className="latex-tree-delete"
                   onClick={(e) => {

@@ -1,7 +1,7 @@
 import { LatexStatusBar } from "../components/LatexStatusBar";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { EditorView, basicSetup } from "codemirror";
-import { keymap } from "@codemirror/view";
+import { keymap, placeholder as cmPlaceholder } from "@codemirror/view";
 import { EditorState, Prec, Transaction } from "@codemirror/state";
 import { StreamLanguage, HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
@@ -90,6 +90,22 @@ const NEW_FILE_SOURCE = `\\documentclass[11pt]{article}
 
 \\end{document}
 `;
+
+/** Pick a project's entry file: main.tex (shallowest) → <folder>.tex → common names → first .tex. */
+function findMainTex(folder: string, list: { name: string }[]): string | null {
+  const prefix = folder + "/";
+  const inside = list.map((f) => f.name).filter((n) => n.startsWith(prefix) && n.toLowerCase().endsWith(".tex"));
+  if (!inside.length) return null;
+  const depth = (n: string) => n.split("/").length;
+  const base = (n: string) => (n.split("/").pop() || "").toLowerCase();
+  const folderBase = (folder.split("/").pop() || "").toLowerCase();
+  const prefer = ["main.tex", `${folderBase}.tex`, "paper.tex", "manuscript.tex", "ms.tex", "article.tex", "index.tex", "thesis.tex"];
+  for (const want of prefer) {
+    const hits = inside.filter((n) => base(n) === want).sort((a, b) => depth(a) - depth(b) || a.localeCompare(b));
+    if (hits.length) return hits[0];
+  }
+  return [...inside].sort((a, b) => depth(a) - depth(b) || a.localeCompare(b))[0];
+}
 
 function todayFilename() {
   return `draft-${new Date().toISOString().slice(0, 10)}`;
@@ -483,7 +499,7 @@ export default function LaTeXEditor() {
   const [folders, setFolders] = useState<string[]>([]);
   const [currentFolder, setCurrentFolder] = useState("");
   const [selected, setSelected] = useState("");
-  const [filename, setFilename] = useState(todayFilename());
+  const [filename, setFilename] = useState("");
   const [renaming, setRenaming] = useState(false);
   const renameOriginalRef = useRef<string>("");
   const renameKindRef = useRef<"file" | "folder" | "asset">("file");
@@ -501,6 +517,7 @@ export default function LaTeXEditor() {
   const [sideTab, setSideTab] = useState<SideTab>("problems");
   const [historyTick, setHistoryTick] = useState(0);
   const pendingJumpRef = useRef<number | null>(null);
+  const pendingProjectRef = useRef<string | null>(null);
   const pendingNeedleRef = useRef<string | null | undefined>(undefined); // set when the jump comes from the PDF
   const flashTimerRef = useRef<number | undefined>(undefined);
   const [synctexId, setSynctexId] = useState<string | null>(null);
@@ -662,7 +679,7 @@ export default function LaTeXEditor() {
   const defaultTemplate = availableTemplates.find((tpl) => tpl.id === templateSettings.defaultId)
     || availableTemplates[0]
     || DEFAULT_TEMPLATE;
-  if (!sourceRef.current) sourceRef.current = defaultTemplate.source;
+  
 
   function persistTemplateSettings(next: typeof templateSettings) {
     setTemplateSettings(next);
@@ -1093,6 +1110,7 @@ export default function LaTeXEditor() {
               ])
             ),
             LATEX_LANG,
+            cmPlaceholder("No file open — pick a project in the sidebar, or upload a folder / .zip."),
             latexDiagnosticsExt,
             EditorView.domEventHandlers({
               paste(event) {
@@ -1149,6 +1167,7 @@ export default function LaTeXEditor() {
       if (f) {
         localStorage.removeItem("yggdrasil:latex-open-folder");
         setCurrentFolder(f);
+        pendingProjectRef.current = f.split("/")[0];
       }
     } catch { /* optional */ }
     refreshFiles();
@@ -1165,8 +1184,14 @@ export default function LaTeXEditor() {
       .listFiles()
       .then((r) => {
         setFolders((r.folders ?? []).filter((folder) => !folder.startsWith("_")));
-        setFiles((r.files ?? []).filter((f) => !f.name.startsWith("_")));
+        const fs = (r.files ?? []).filter((f) => !f.name.startsWith("_"));
+        setFiles(fs);
         setAssets((r.assets ?? []).filter((f) => !f.name.startsWith("_")));
+        const pending = pendingProjectRef.current;
+        if (pending) {
+          pendingProjectRef.current = null;
+          void openProject(pending, fs);
+        }
       })
       .catch(() => {});
   }
@@ -1202,8 +1227,8 @@ export default function LaTeXEditor() {
       clearDiags();
     }
     if (!name) {
-      setFilename(todayFilename());
-      setSource(defaultTemplate.source, { recordHistory: false });
+      setFilename("");
+      setSource("", { recordHistory: false });
       setDirty(false);
       return;
     }
@@ -1281,12 +1306,16 @@ export default function LaTeXEditor() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, []);
 
-  async function handleCompile() {
+  async function handleCompile(override?: { source: string; name: string }) {
+    if (!override && !filename.trim()) {
+      setSaveMsg({ text: "Open a project or create a file first", ok: false });
+      return;
+    }
     setViewAsset(null);
     setCompiling(true);
     clearDiags();
     try {
-      const r = await api.latex.compile(getSource(), filename.trim() || "draft");
+      const r = await api.latex.compile(override ? override.source : getSource(), override ? override.name : filename.trim());
       setPdfFromBase64(r.pdf_b64);
       setSynctexId(r.synctex_id ?? null);
       const ds = r.diagnostics ?? [];
@@ -1563,12 +1592,59 @@ export default function LaTeXEditor() {
     await handleRenamePath(prompt.src, dest);
   }
 
-  function handleOpenFolder(folder: string) {
+  /** Open a project folder: show its main .tex and compile it straight away. */
+  async function openProject(folder: string, list: { name: string }[] = files) {
     setCurrentFolder(folder);
-    setSelected("");
+    setViewAsset(null);
     setSaveMsg(null);
     clearPdfUrl();
     clearDiags();
+    try { localStorage.setItem("yggdrasil:latex-last-project", folder); } catch { /* optional */ }
+    const main = findMainTex(folder, list);
+    if (!main) {
+      setSelected("");
+      setFilename("");
+      setSource("", { recordHistory: false });
+      setDirty(false);
+      setSaveMsg({ text: `No .tex file in "${folder}" yet`, ok: false });
+      return;
+    }
+    const stem = main.replace(/\.tex$/i, "");
+    try {
+      const r = await api.latex.getFile(stem);
+      setFilename(stem);
+      setSelected(main);
+      setSource(r.source, { recordHistory: false });
+      setDirty(false);
+      await handleCompile({ source: r.source, name: stem });
+    } catch {
+      setSaveMsg({ text: `Could not open ${main}`, ok: false });
+    }
+  }
+
+  /** Re-list the vault and open the given project (used after an upload / zip import). */
+  async function refreshAndOpenProject(folder: string) {
+    try {
+      const l = await api.latex.listFiles();
+      const fs = (l.files ?? []).filter((f) => !f.name.startsWith("_"));
+      setFolders((l.folders ?? []).filter((x) => !x.startsWith("_")));
+      setFiles(fs);
+      setAssets((l.assets ?? []).filter((f) => !f.name.startsWith("_")));
+      await openProject(folder, fs);
+    } catch {
+      refreshFiles();
+    }
+  }
+
+  function handleOpenFolder(folder: string) {
+    const isProject = folder !== "" && !folder.includes("/");
+    if (isProject && !(folder === currentFolder && selected.startsWith(folder + "/"))) {
+      void openProject(folder);
+      return;
+    }
+    setCurrentFolder(folder);
+    if (folder === "" || !selected.startsWith(folder + "/")) setSelected("");
+    setSaveMsg(null);
   }
 
   function handleNewFile() {
@@ -1630,18 +1706,7 @@ export default function LaTeXEditor() {
     setSaveMsg({ text: `Importing ${file.name}…`, ok: true });
     try {
       const r = await api.latex.importZip(file.name, await fileToBase64(file));
-      refreshFiles();
-      setCurrentFolder(r.project);
-      if (r.main) {
-        const stem = `${r.project}/${r.main}`;
-        const f = await api.latex.getFile(stem);
-        setFilename(stem);
-        setSelected(`${stem}.tex`);
-        setSource(f.source, { recordHistory: false });
-        setDirty(false);
-        clearPdfUrl();
-        clearDiags();
-      }
+      await refreshAndOpenProject(r.project);
       const notes = [
         r.renamed.length ? `${r.renamed.length} renamed` : "",
         r.skipped_count ? `${r.skipped_count} unsupported skipped` : "",
@@ -1670,31 +1735,45 @@ export default function LaTeXEditor() {
       return;
     }
 
+    // Everything uploaded outside a project becomes a project folder of its own,
+    // so the root stays a clean list of projects instead of a pile of loose files.
+    let baseFolder = currentFolder;
+    if (!baseFolder) {
+      const clean = items.map((i) => sanitizeRelPath(i.relativePath)).filter(Boolean);
+      const hasFolder = clean.some((r) => r.includes("/"));
+      if (hasFolder) {
+        const top = clean.find((r) => r.includes("/"))!.split("/")[0];
+        if (folders.includes(top) && !window.confirm(`Project "${top}" already exists. Merge the upload into it?`)) return;
+      } else {
+        const firstTex = clean.find((r) => r.toLowerCase().endsWith(".tex"));
+        if (firstTex) {
+          const stem = firstTex.replace(/\.tex$/i, "");
+          let name = stem.replace(/^draft-/, "paper-") || "project";
+          let n = 2;
+          while (folders.includes(name)) name = `${stem}-${n++}`;
+          baseFolder = name;
+        }
+      }
+    }
+
     let uploaded = 0;
     const failed: string[] = [];
-    let lastTex: string | null = null;
-    let projectRoot: string | null = null;
+    let projectRoot: string | null = baseFolder ? baseFolder.split("/")[0] : null;
 
     for (const { file, relativePath } of items) {
       const rel = sanitizeRelPath(relativePath);
       if (!rel || !isAllowedUpload(rel)) continue;
 
-      const targetRel = currentFolder ? `${currentFolder}/${rel}` : rel;
+      const targetRel = baseFolder ? `${baseFolder}/${rel}` : rel;
       const lower = rel.toLowerCase();
       const isText = TEXT_UPLOAD_EXTS.some((ext) => lower.endsWith(ext));
 
-      // Track top-level folder of a multi-file / folder upload
-      if (rel.includes("/")) {
-        const top = (currentFolder ? `${currentFolder}/${rel}` : rel).split("/")[0];
-        projectRoot = projectRoot ?? top;
-      }
+      if (!projectRoot && rel.includes("/")) projectRoot = rel.split("/")[0];
 
       try {
         if (isText && lower.endsWith(".tex")) {
           const source = await file.text();
-          const stem = targetRel.replace(/\.tex$/i, "");
-          await api.latex.save(stem, source);
-          lastTex = `${stem}.tex`;
+          await api.latex.save(targetRel.replace(/\.tex$/i, ""), source);
         } else if (isText) {
           const source = await file.text();
           const b64 = btoa(unescape(encodeURIComponent(source)));
@@ -1710,39 +1789,12 @@ export default function LaTeXEditor() {
       }
     }
 
-    refreshFiles();
-
-    if (lastTex) {
-      const stem = lastTex.replace(/\.tex$/, "");
-      // Prefer main.tex when a project folder was uploaded
-      const preferred = items
-        .map((i) => sanitizeRelPath(i.relativePath))
-        .find((p) => /(^|\/)main\.tex$/i.test(p));
-      const openStem = preferred
-        ? (currentFolder ? `${currentFolder}/${preferred}` : preferred).replace(/\.tex$/i, "")
-        : stem;
-      try {
-        const r = await api.latex.getFile(openStem);
-        setFilename(openStem);
-        setSelected(`${openStem}.tex`);
-        setSource(r.source, { recordHistory: false });
-        setDirty(false);
-        if (openStem.includes("/")) {
-          const parent = openStem.split("/").slice(0, -1).join("/");
-          setCurrentFolder(parent);
-        } else if (projectRoot) {
-          setCurrentFolder(projectRoot);
-        }
-      } catch {
-        /* listing refresh is enough */
-      }
-    } else if (projectRoot) {
-      setCurrentFolder(projectRoot);
-    }
-
+    if (projectRoot) await refreshAndOpenProject(projectRoot);
+    else refreshFiles();
     setSaveMsg({
       text:
         (uploaded === 1 ? `Uploaded ${uploaded} file` : `Uploaded ${uploaded} files`) +
+        (projectRoot ? ` into "${projectRoot}"` : "") +
         (failed.length ? ` — ${failed.length} failed (${failed.slice(0, 3).join(", ")}${failed.length > 3 ? ", …" : ""})` : ""),
       ok: failed.length === 0,
     });
@@ -1784,6 +1836,12 @@ export default function LaTeXEditor() {
     event.target.value = "";
   }
 
+  const projectMeta: Record<string, { main: string | null; count: number }> = {};
+  for (const folder of folders.filter((f) => !f.includes("/"))) {
+    const main = findMainTex(folder, files);
+    const count = files.filter((f) => f.name.startsWith(folder + "/")).length + assets.filter((a) => a.name.startsWith(folder + "/")).length;
+    projectMeta[folder] = { main: main ? main.slice(folder.length + 1) : null, count };
+  }
   const filteredFiles = visibleFiles.filter((f) => f.name.toLowerCase().includes(searchTerm.toLowerCase()));
   const filteredAssets = visibleAssets.filter((f) => f.name.toLowerCase().includes(searchTerm.toLowerCase()));
   const filteredFolders = visibleFolders.filter((folder) => folder.toLowerCase().includes(searchTerm.toLowerCase()));
@@ -1856,6 +1914,9 @@ export default function LaTeXEditor() {
       folders={filteredFolders}
       selected={selected}
       currentFolder={currentFolder}
+      groupRoot
+      projectMeta={projectMeta}
+      mainFile={currentFolder ? findMainTex(currentFolder.split("/")[0], files) ?? "" : ""}
       onSelect={handleSelectFile}
       onOpenFolder={handleOpenFolder}
       onDelete={handleDelete}

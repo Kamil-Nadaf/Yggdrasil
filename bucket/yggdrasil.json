@@ -1,12 +1,12 @@
 {
-  "version": "0.5.13",
+  "version": "0.5.14",
   "description": "Self-hosted research app: read arXiv papers, notes, LaTeX, slides",
   "homepage": "https://github.com/Kamil-Nadaf/Yggdrasil",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/Kamil-Nadaf/Yggdrasil/releases/download/v0.5.13/Yggdrasil-20261130-windows.zip",
-      "hash": "dc7a5fe2ffc31dc39625e579ad964461b9c2054f6ad821ed2ca88efea0ea9c60"
+      "url": "https://github.com/Kamil-Nadaf/Yggdrasil/releases/download/v0.5.14/Yggdrasil-20261130-windows.zip",
+      "hash": "c6b80f981b6d860a60f9f3d22c946ae04afa7965b8220f01dd4affd0595127fe"
     }
   },
   "extract_dir": "Yggdrasil-windows",

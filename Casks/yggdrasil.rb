@@ -1,14 +1,14 @@
 cask "yggdrasil" do
-  version "0.5.14"
+  version "0.5.15"
 
   on_arm do
-    sha256 "8d2084bbd8c20ca196ddda8168f7713ecc99966b25c2a249c1852b7c77a80aed"
-    url "https://github.com/Kamil-Nadaf/Yggdrasil/releases/download/v0.5.14/Yggdrasil-20261130-mac-arm64.dmg"
+    sha256 "e789cebcad1f1e2a5a542909a4009e826e6f4486893467af0c83c4d9127b64c4"
+    url "https://github.com/Kamil-Nadaf/Yggdrasil/releases/download/v0.5.15/Yggdrasil-20261209-mac-arm64.dmg"
   end
 
   on_intel do
-    sha256 "6c60465f2e90dd5fd1c1d4310d1f8dffb9d1b097bc91486d30968a49a01af01a"
-    url "https://github.com/Kamil-Nadaf/Yggdrasil/releases/download/v0.5.14/Yggdrasil-20261130-mac-intel.dmg"
+    sha256 "ee293d9344daa314acc1223e34c1599a337a0c1685fb80a025f15bd3c930a865"
+    url "https://github.com/Kamil-Nadaf/Yggdrasil/releases/download/v0.5.15/Yggdrasil-20261209-mac-intel.dmg"
   end
 
   name "Yggdrasil"

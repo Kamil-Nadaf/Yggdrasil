@@ -15,6 +15,7 @@ import {
 import { api, type LatexFile, type LatexDiagnostic } from "../api/client";
 import LatexSidePanel, { type SideTab } from "../components/LatexSidePanel";
 import { latexDiagnosticsExt, setLineMarks, flashSource } from "../lib/latexDiagnosticsExt";
+import { latexMathHover } from "../lib/latexMathHoverExt";
 import "pdfjs-dist/web/pdf_viewer.css";
 import { LATEX_TEMPLATES, type LatexTemplate } from "../lib/latexTemplates";
 import {
@@ -369,11 +370,23 @@ function PreviewPane({
           wrap.style.setProperty("--total-scale-factor", String(viewport.scale));
           const canvas = document.createElement("canvas");
           canvas.className = "latex-pdf-page";
-          canvas.width = viewport.width;
-          canvas.height = viewport.height;
+          // Draw at device resolution (and through the app's CSS zoom), otherwise the page is
+          // rasterised at CSS-pixel size and looks blurry on Retina / zoomed screens.
+          const cssZoom = host.offsetWidth ? host.getBoundingClientRect().width / host.offsetWidth : 1;
+          let outScale = Math.min(Math.max((window.devicePixelRatio || 1) * (cssZoom || 1), 2), 4);
+          const maxPixels = 24_000_000; // keep very long/zoomed pages within canvas memory limits
+          outScale = Math.min(outScale, Math.sqrt(maxPixels / Math.max(1, viewport.width * viewport.height)));
+          canvas.width = Math.floor(viewport.width * outScale);
+          canvas.height = Math.floor(viewport.height * outScale);
+          canvas.style.width = `${viewport.width}px`;
+          canvas.style.height = `${viewport.height}px`;
           const ctx = canvas.getContext("2d");
           if (!ctx) continue;
-          await page.render({ canvasContext: ctx, viewport }).promise;
+          await page.render({
+            canvasContext: ctx,
+            viewport,
+            transform: [outScale, 0, 0, outScale, 0, 0],
+          }).promise;
           if (cancelled) return;
           wrap.appendChild(canvas);
           // selectable / searchable text over the page image
@@ -1112,6 +1125,7 @@ export default function LaTeXEditor() {
             LATEX_LANG,
             cmPlaceholder("No file open — pick a project in the sidebar, or upload a folder / .zip."),
             latexDiagnosticsExt,
+            latexMathHover,
             EditorView.domEventHandlers({
               paste(event) {
                 const images = imageFilesFrom(event.clipboardData);
